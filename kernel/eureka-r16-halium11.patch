@@ -1,0 +1,121 @@
+diff --git a/drivers/video/fbdev/exynos/dpu_7885/decon_core.c b/drivers/video/fbdev/exynos/dpu_7885/decon_core.c
+--- a/drivers/video/fbdev/exynos/dpu_7885/decon_core.c
++++ b/drivers/video/fbdev/exynos/dpu_7885/decon_core.c
+@@ -1545,6 +1545,10 @@
+ 	}
+ }
+ 
++#define A10_DEFER_DEPTH 2
++static struct decon_dma_buf_data a10_defer_bufs[A10_DEFER_DEPTH][MAX_DECON_WIN][MAX_PLANE_CNT];
++static int a10_defer_idx;
++
+ static void decon_release_old_bufs(struct decon_device *decon,
+ 		struct decon_reg_data *regs,
+ 		struct decon_dma_buf_data (*dma_bufs)[MAX_PLANE_CNT],
+@@ -1552,6 +1556,30 @@
+ {
+ 	int i, j;
+ 
++	if (decon->id == 0 && decon->dt.out_type == DECON_OUT_DSI) {
++		int slot = a10_defer_idx;
++
++		for (i = 0; i < decon->dt.max_win; i++) {
++			for (j = 0; j < MAX_PLANE_CNT; ++j) {
++				struct decon_dma_buf_data *old = &a10_defer_bufs[slot][i][j];
++
++				if (old->dma_addr)
++					decon_free_dma_buf(decon, old);
++
++				if (j < plane_cnt[i] && dma_bufs[i][j].dma_addr) {
++					if (dma_bufs[i][j].fence) {
++						sync_fence_put(dma_bufs[i][j].fence);
++						dma_bufs[i][j].fence = NULL;
++					}
++					*old = dma_bufs[i][j];
++					memset(&dma_bufs[i][j], 0, sizeof(struct decon_dma_buf_data));
++				}
++			}
++		}
++		a10_defer_idx = (slot + 1) % A10_DEFER_DEPTH;
++		return;
++	}
++
+ 	for (i = 0; i < decon->dt.max_win; i++) {
+ 		for (j = 0; j < plane_cnt[i]; ++j)
+ 			if (decon->dt.out_type == DECON_OUT_WB)
+diff --git a/include/linux/kref.h b/include/linux/kref.h
+index 91f055ba..e2df6d39 100755
+--- a/include/linux/kref.h
++++ b/include/linux/kref.h
+@@ -33,12 +33,10 @@ static inline void kref_init(struct kref *kref)
+ 	atomic_set(&kref->refcount, 1);
+ }
+ 
+-/*
+ static inline int kref_read(const struct kref *kref)
+ {
+ 	return atomic_read(&kref->refcount);
+ }
+-*/
+ 
+ /**
+  * kref_get - increment refcount for object.
+diff --git a/init/initramfs.c b/init/initramfs.c
+index 52059169..a356d453 100755
+--- a/init/initramfs.c
++++ b/init/initramfs.c
+@@ -621,7 +621,7 @@ static int __init populate_rootfs(void)
+ {
+ 	char *err;
+ 
+-	if (do_skip_initramfs) {
++	if (do_skip_initramfs && !initrd_start) {
+ 		if (initrd_start)
+ 			free_initrd();
+ 		return default_rootfs();
+diff --git a/net/ipv4/ping.c b/net/ipv4/ping.c
+index c2cabcca..e0b23f1f 100755
+--- a/net/ipv4/ping.c
++++ b/net/ipv4/ping.c
+@@ -1227,7 +1227,7 @@ static void __net_exit ping_v4_proc_exit_net(struct net *net)
+ 	ping_proc_unregister(net, &ping_v4_seq_afinfo);
+ }
+ 
+-static __initdata struct pernet_operations ping_v4_net_ops = {
++static __net_initdata struct pernet_operations ping_v4_net_ops = {
+ 	.init = ping_v4_proc_init_net,
+ 	.exit = ping_v4_proc_exit_net,
+ };
+diff --git a/scripts/build_a10.sh b/scripts/build_a10.sh
+index f3a67267..364c8d28 100755
+--- a/scripts/build_a10.sh
++++ b/scripts/build_a10.sh
+@@ -25,7 +25,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ cd "$ROOT"
+ 
+ DEFCONFIG=exynos7885-a10_defconfig
+-FRAGMENTS="oneui.config oneui2.config a10fix.config r16.config"
++FRAGMENTS="droidian/common_fragments/halium.config droidian/common_fragments/droidian.config droidian/a10.config oneui.config oneui2.config a10fix.config r16.config"
+ TC="${TC:?Set TC to the Proton clang toolchain directory (bin/clang inside)}"
+ JOBS="${JOBS:-$(nproc)}"
+ 
+@@ -93,6 +93,9 @@ do_config() {
+         # pins the output to out/.config (default would be ./.config in cwd).
+         KCONFIG_CONFIG="$ROOT/out/.config" \
+                 scripts/kconfig/merge_config.sh -m -r out/.config \
++                droidian/common_fragments/halium.config \
++                droidian/common_fragments/droidian.config \
++                droidian/a10.config \
+                 arch/arm64/configs/oneui.config \
+                 arch/arm64/configs/oneui2.config \
+                 arch/arm64/configs/a10fix.config \
+@@ -151,6 +154,7 @@ case "${1:-all}" in
+         config) do_config ;;
+         dtb)    do_dtb ;;
+         image)  do_image ;;
+-        all)    do_config; do_dtb; do_image ;;
+-        *) echo "usage: $0 [config|dtb|image|all]"; exit 1 ;;
++        all)      do_config; do_dtb; do_image ;;
++        droidian) do_config; do_image ;;
++        *) echo "usage: $0 [config|dtb|image|droidian|all]"; exit 1 ;;
+ esac

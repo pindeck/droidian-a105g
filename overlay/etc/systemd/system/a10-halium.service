@@ -1,0 +1,12 @@
+[Unit]
+Description=Galaxy A10 Minimal Android LXC + APEX Bringup
+After=local-fs.target systemd-udev-settle.service
+Before=phosh.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/a10-halium-start.sh
+
+[Install]
+WantedBy=multi-user.target

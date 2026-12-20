@@ -1,0 +1,194 @@
+#!/bin/busybox sh
+export PATH=/bin:/sbin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /dev/binderfs /sys/kernel/config /mnt_data /mnt_cache /newroot
+mount -t devpts -o noexec,nosuid,gid=5,mode=0620 devpts /dev/pts
+mount -t configfs none /sys/kernel/config
+
+# Mount binderfs & expose standard Android/Halium binder nodes
+if mount -t binder binder /dev/binderfs -o stats=global 2>/dev/null || mount -t binder binder /dev/binderfs 2>/dev/null; then
+	chmod 666 /dev/binderfs/*binder 2>/dev/null || true
+	for n in binder hwbinder vndbinder; do
+		[ -e "/dev/binderfs/$n" ] && [ ! -e "/dev/$n" ] && ln -sf "/dev/binderfs/$n" "/dev/$n"
+	done
+fi
+
+start_usb_rndis() {
+	[ -w /sys/class/usb_notify/usb_control/disable ] && echo -n "OFF" > /sys/class/usb_notify/usb_control/disable
+	[ -w /sys/class/host_notify/usb_otg/mode ] && echo -n "NONE" > /sys/class/host_notify/usb_otg/mode
+
+	CFG=/sys/kernel/config
+	G=$CFG/usb_gadget/g1
+	A=/sys/class/android_usb/android0
+
+	mkdir -p $G $G/strings/0x409 $G/configs/b.1 $G/configs/b.1/strings/0x409 $G/functions/rndis.0
+	echo -n "droidian-a105g" > $G/strings/0x409/serialnumber
+	echo -n "SAMSUNG" > $G/strings/0x409/manufacturer
+	echo -n "SAMSUNG_Android" > $G/strings/0x409/product
+	echo -n "Conf 1" > $G/configs/b.1/strings/0x409/configuration
+	echo -n "0x1f4" > $G/configs/b.1/MaxPower
+	ln -s $G/functions/rndis.0 $G/configs/b.1/rndis.0 2>/dev/null
+
+	if [ -d $G/os_desc ]; then
+		echo -n "1" > $G/os_desc/use
+		echo -n "0xcd" > $G/os_desc/b_vendor_code
+		echo -n "MSFT100" > $G/os_desc/qw_sign
+		ln -s $G/configs/b.1 $G/os_desc/b.1 2>/dev/null
+	fi
+	if [ -d $G/functions/rndis.0/os_desc/interface.rndis ]; then
+		echo -n "RNDIS" > $G/functions/rndis.0/os_desc/interface.rndis/compatible_id
+		echo -n "5162001" > $G/functions/rndis.0/os_desc/interface.rndis/sub_compatible_id
+	fi
+
+	for i in 1 2 3 4 5; do
+		[ -e /sys/class/udc/13600000.dwc3 ] && break
+		sleep 1
+	done
+
+	echo -n "0" > $A/enable 2>/dev/null
+	echo -n "0x6863" > $G/idProduct 2>/dev/null
+	echo -n "0x04E8" > $G/idVendor 2>/dev/null
+	echo -n "rndis" > $A/functions 2>/dev/null
+	echo -n "13600000.dwc3" > $G/UDC 2>/dev/null
+	echo -n "1" > $A/enable 2>/dev/null
+	sleep 2
+
+	IFACE=""
+	for i in rndis0 usb0 ncm0; do
+		if ifconfig "$i" 192.168.2.15 netmask 255.255.255.0 up 2>/dev/null; then
+			IFACE="$i"
+			break
+		fi
+	done
+
+	if [ -n "$IFACE" ]; then
+		cat << DHCP_EOF > /etc/udhcpd.conf
+start 192.168.2.20
+end 192.168.2.90
+lease_file /var/udhcpd.leases
+interface $IFACE
+option subnet 255.255.255.0
+DHCP_EOF
+		busybox udhcpd 2>/dev/null || true
+	fi
+}
+
+fallback_shell() {
+	REASON="$1"
+	start_usb_rndis
+	busybox telnetd -p 23 -l /bin/sh 2>/tmp/telnetd.err || true
+	if [ -b /dev/mmcblk0p28 ] && mount -t ext4 -o nosuid,nodev,noatime,barrier=1 /dev/mmcblk0p28 /mnt_cache 2>/dev/null; then
+		{
+			echo "=== DROIDIAN A105G INITRD FALLBACK ==="
+			echo "reason: $REASON"
+			echo "iface: $IFACE"
+			uname -a
+			dmesg | tail -n 60
+		} > /mnt_cache/droidian-boot.log 2>&1
+		sync
+		umount /mnt_cache 2>/dev/null || true
+	fi
+	while :; do sleep 30; done
+}
+
+# Wait briefly for eMMC partitions
+for i in 1 2 3 4 5; do
+	[ -b /dev/mmcblk0p32 ] && break
+	sleep 1
+done
+
+[ -b /dev/mmcblk0p32 ] || fallback_shell "no_mmcblk0p32"
+
+if ! mount -t ext4 -o rw,noatime /dev/mmcblk0p32 /mnt_data 2>/dev/null; then
+	mount -o rw,noatime /dev/mmcblk0p32 /mnt_data 2>/dev/null || fallback_shell "mount_userdata_failed"
+fi
+
+ROOTFS_IMG=""
+for cand in /mnt_data/rootfs.img /mnt_data/halium-rootfs.img /mnt_data/data/rootfs.img; do
+	if [ -f "$cand" ]; then
+		ROOTFS_IMG="$cand"
+		break
+	fi
+done
+
+[ -n "$ROOTFS_IMG" ] || fallback_shell "rootfs_img_not_found_on_userdata"
+
+if ! mount -t ext4 -o loop,rw,noatime "$ROOTFS_IMG" /newroot 2>/dev/null; then
+	mount -o loop,rw,noatime "$ROOTFS_IMG" /newroot 2>/dev/null || fallback_shell "mount_rootfs_img_failed"
+fi
+
+[ -x /newroot/sbin/init ] || fallback_shell "no_sbin_init_in_rootfs"
+
+# Disable SELinux policy load inside Droidian (no policy.34 present)
+mkdir -p /newroot/etc/selinux
+printf "SELINUX=disabled\n" > /newroot/etc/selinux/config
+
+# Prepare /android/* mount points expected by Droidian's lxc@android & android-mount.service
+mkdir -p /newroot/android/data /newroot/android/vendor /newroot/android/system /newroot/android/cache /newroot/var/lib/lxc/android/rootfs
+mount -o bind /mnt_data /newroot/android/data 2>/dev/null || true
+
+if [ -b /dev/mmcblk0p26 ]; then
+	mount -o ro /dev/mmcblk0p26 /newroot/android/vendor 2>/dev/null || true
+fi
+
+if [ -b /dev/mmcblk0p28 ]; then
+	mount -t ext4 -o nosuid,nodev,noatime,barrier=1 /dev/mmcblk0p28 /newroot/android/cache 2>/dev/null || true
+fi
+
+if [ -f /newroot/var/lib/lxc/android/android-rootfs.img ]; then
+	if mount -o loop,ro /newroot/var/lib/lxc/android/android-rootfs.img /newroot/var/lib/lxc/android/rootfs 2>/dev/null; then
+		[ -d /newroot/var/lib/lxc/android/rootfs/system ] && mount -o bind /newroot/var/lib/lxc/android/rootfs/system /newroot/android/system 2>/dev/null || true
+	fi
+fi
+
+# Bring up Samsung RNDIS + udhcpd
+start_usb_rndis
+
+# Write clean post-switch_root wrapper directly into Droidian's rootfs
+mkdir -p /newroot/usr/local/sbin
+cat > /newroot/usr/local/sbin/a10-init-wrap.sh << 'WRAP_EOF'
+#!/bin/sh
+echo "=== A10 INIT WRAP REACHED ===" > /android/cache/a10-wrap.log
+date >> /android/cache/a10-wrap.log 2>&1 || true
+if [ -x /usr/local/sbin/busybox ]; then
+    /usr/local/sbin/busybox telnetd -p 23 -l /bin/sh >> /android/cache/a10-wrap.log 2>&1
+    echo "telnetd_rc=$?" >> /android/cache/a10-wrap.log
+fi
+# Snapshot dmesg 5s after starting systemd in background so we never lose early boot logs
+(
+    sleep 5
+    if [ -x /usr/local/sbin/busybox ]; then
+        /usr/local/sbin/busybox dmesg > /android/cache/droidian-dmesg-5s.log 2>&1
+        /usr/local/sbin/busybox ps > /android/cache/droidian-ps-5s.log 2>&1
+    fi
+) &
+sync
+export SYSTEMD_CGROUP_ENABLE_LEGACY_FORCE=1
+export SYSTEMD_LOG_LEVEL=info
+exec /sbin/init
+WRAP_EOF
+chmod 0755 /newroot/usr/local/sbin/a10-init-wrap.sh
+
+# Log pre-flight info
+if [ -d /newroot/android/cache ]; then
+	{
+		echo "=== DROIDIAN A105G INITRD HANDOFF (WRAP) ==="
+		echo "rootfs_img: $ROOTFS_IMG"
+		echo "iface: $IFACE"
+		uname -a
+		cat /newroot/etc/selinux/config 2>&1
+		ls -la /newroot/usr/local/sbin/busybox /newroot/usr/local/sbin/a10-init-wrap.sh 2>&1
+		ls -la /dev/binder /dev/hwbinder /dev/vndbinder 2>&1
+	} > /newroot/android/cache/droidian-boot.log 2>&1
+	sync
+fi
+
+# Move virtual filesystems into newroot and hand off cleanly via wrapper
+mount -o move /dev /newroot/dev
+mount -o move /proc /newroot/proc
+mount -o move /sys /newroot/sys
+
+exec switch_root /newroot /usr/local/sbin/a10-init-wrap.sh || fallback_shell "switch_root_failed"
