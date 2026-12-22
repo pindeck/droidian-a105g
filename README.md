@@ -36,6 +36,3 @@ Default Droidian 101 PIN/password: `1234`.
 - `initrd/` — Custom initramfs `init` script (RNDIS `04e8:6863` / `192.168.2.15`, Android mounts, `switch_root` wrapper)
 - `overlay/` — `systemd-journald` fix, `/dev/ion` & `/dev/mali0` udev rule, `a10-halium.service`, `phosh.service.d` drop-ins, `phoc.ini` snippet
 - `scripts/` — `start-minimal-lxc.sh` (manual) and `a10-halium-start.sh` (auto-boot)
-
-## Releases / Large Images
-Large binaries (`rootfs.img.gz`, `halium-boot-*.img`) are excluded from git and distributed via GitHub Releases / Gofile.
